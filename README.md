@@ -22,3 +22,41 @@ uv run src/main.py
 ```
 
 Settings are in `src/config.py`. Output goes to `data/processed` and `results/figures`.
+
+## Notebook
+
+`notebooks/co-expression.py` goes through the analysis step by step, from the raw
+database to the network: what we looked at, what we found, and what we decided. It
+is self-contained and has its own settings at the top, separate from
+`src/config.py`.
+
+The database must be running (`docker compose up -d --wait`). A full run needs a
+few GB of RAM and takes a few minutes, mostly for the network drawing.
+
+### Working on the notebook
+
+The notebook is committed as a plain `.py` file
+([Jupytext](https://jupytext.readthedocs.io) percent format), so git diffs and
+merges work normally. The `.ipynb` file is local only and is not committed.
+
+The results (plots, tables) are committed separately as
+`notebooks/co-expression.html`. Open it in a browser to see them without running
+anything.
+
+1. Write in `notebooks/co-expression.ipynb` (VS Code, VSCodium or
+   `uv run jupyter lab`). If it does not exist yet, create it from the `.py`:
+
+   ```bash
+   uv run jupytext --sync notebooks/co-expression.py
+   ```
+
+2. Before committing, run all cells, save, then update the `.py` and the HTML from
+   the notebook (make sure you've ran and saved the notebook, as these results will be used):
+
+   ```bash
+   uv run jupytext --sync notebooks/*.ipynb
+   uv run jupyter nbconvert --log-level ERROR --to html notebooks/co-expression.ipynb
+   ```
+
+3. After pulling someone else's changes, close the notebook and run the same
+   `--sync` command to update your `.ipynb` from the new `.py`.
