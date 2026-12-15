@@ -16,14 +16,23 @@ import pandas as pd
 from sqlalchemy import create_engine
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection
+from matplotlib.patches import Rectangle
+from matplotlib.colors import to_rgb
 import numpy as np
 import networkx as nx
+import igraph as ig
+import leidenalg
 
 DB_URL = "mysql+pymysql://fly:atlas@127.0.0.1:3307/FlyAtlas2"
+
+SEED = 1 # Random seed for the layout, sampling and clustering, so every run gives the same result
 
 MIN_FPKM = 1 # A gene counts as expressed in a sample at this FPKM or higher
 MIN_SAMPLES = 12 # A gene is kept if it is expressed in at least this many samples
 MIN_CORRELATION = 0.8 # Two genes are connected if their absolute correlation is at least this
+
+RESOLUTION = 1.0 # Leiden resolution: higher gives more, smaller modules
+MIN_MODULE_SIZE = 30 # Modules with fewer genes are marked as unassigned
 
 engine = create_engine(DB_URL)
 
@@ -355,7 +364,7 @@ peak_tissue = (
 )
 
 network = nx.from_pandas_edgelist(edges, "gene_a", "gene_b")
-layout = nx.spring_layout(network, seed=1, iterations=50)
+layout = nx.spring_layout(network, seed=SEED, iterations=50)
 
 nodes = list(network.nodes)
 xy = np.array([layout[gene] for gene in nodes])
@@ -387,7 +396,7 @@ plt.show()
 # %%
 degree = pd.concat([edges["gene_a"], edges["gene_b"]]).value_counts()
 
-sample = np.random.default_rng(0).choice(degree.index, 2000, replace=False)
+sample = np.random.default_rng(SEED).choice(degree.index, 2000, replace=False)
 order = peak_tissue[sample].sort_values()
 positions = log_expression.index.get_indexer(order.index)
 connected = np.abs(correlation[np.ix_(positions, positions)]) >= MIN_CORRELATION
@@ -455,4 +464,178 @@ image = ax.imshow(
 ax.axvspan(testis_positions.min() - 0.5, testis_positions.max() + 0.5, fill=False)
 ax.set(xlabel="Samples (alphabetical)", ylabel="Top 1,000 hubs", xticks=[], yticks=[])
 fig.colorbar(image, label="log2(FPKM + 1)")
+plt.show()
+
+# %% [markdown]
+# ## 5. Gene modules
+#
+# A **module** is a group of genes that are more strongly connected to each other than to the rest of the network. Genes in one module rise and fall together, which suggests they are regulated together or work in the same process.
+#
+# We find modules with the **Leiden** algorithm. It splits the networks so that there are as many connections as possible *inside* modules and as few as possible *between* them (this score is called **modularity**). `RESOLUTION` sets the scale: higher values give more, smaller modules.
+#
+# **Why Leiden?**
+#
+# - It works directly on the network we built in section 3, so the modules follow from the same connections we described in section 4.
+# - It finds the number of modules by itself. Methods like k-means need the number of groups in advance, and we don't know it.
+# - It is fast enough for 1.1 million connections.
+# - It improves on the older, widely used Louvain algorithm: Louvain can produce modules whose genes are not actually connected to each other, Leiden guarantees that every module is connected (Traag, Waltman & van Eck, 2019).
+#
+# The standard method for co-expression modules is **WGCNA**, which uses a different kind of network hierarchical clustering. At the end of this section we run a WGCNA-style analysis as an independent check, and compare the modules of both methods.
+#
+# We only use the positive connections: a module should contain genes that rise together. Each connection is weighted by its correlation.
+
+# %%
+positive = edges[edges["correlation"] > 0]
+gene_index = pd.Series(np.arange(len(genes)), index=genes)
+
+graph = ig.Graph(
+    n=len(genes),
+    edges=np.column_stack([
+        gene_index[positive["gene_a"]].to_numpy(),
+        gene_index[positive["gene_b"]].to_numpy(),
+    ]),
+)
+graph.es["weight"] = positive["correlation"].to_numpy()
+
+print(f"Negative connections left out: {len(edges) - len(positive):,}")
+print(f"Graph: {graph.vcount():,} genes, {graph.ecount():,} connections")
+
+# %%
+partition = leidenalg.find_partition(
+    graph,
+    leidenalg.RBConfigurationVertexPartition,
+    weights="weight",
+    resolution_parameter=RESOLUTION,
+    seed=SEED,
+)
+modules = pd.Series(partition.membership, index=genes, name="module")
+
+print(f"Modularity: {partition.modularity:.3f}")
+print(f"Groups found: {modules.nunique():,}")
+modules.value_counts().head(15)
+
+# %% [markdown]
+# Every gene without connections ends up in a "module" of its own, and some genes form very small groups. Small groups are not useful: there are too few genes to say what they do (GO enrichment in 5.8 needs enough genes). Modules smaller than `MIN_MODULE_SIZE` are marked as **unassigned** (`-1`).
+
+# %%
+membership = pd.Series(partition.membership, index=genes)
+sizes = membership.map(membership.value_counts())
+modules = membership.where(sizes >= MIN_MODULE_SIZE, -1).rename("module")
+
+isolated = np.array(graph.degree()) == 0
+unassigned = modules == -1
+
+print(f"Modules: {modules[~unassigned].nunique()}")
+print(f"Genes in a module: {(~unassigned).sum():,}")
+print(f"Unassigned: {unassigned.sum():,} "
+      f"({isolated.sum():,} without connections, "
+      f"{unassigned.sum() - isolated.sum():,} in groups smaller than {MIN_MODULE_SIZE})")
+
+# %% [markdown]
+# ### Choosing the resolution
+#
+# `RESOLUTION` is a choice we make, so we check how much the modules depend on it. We run Leiden at several resolutions and count the modules (of at least `MIN_MODULE_SIZE` genes), the size of the largest one, and the modularity.
+#
+# A good resolution lies in a range where the result barely changes: then the modules are a property of the data, not of our setting.
+
+# %%
+rows = []
+for resolution in [0.1, 0.2, 0.5, 0.75, 1, 1.25, 1.5, 2, 5, 10]:
+    result = leidenalg.find_partition(
+        graph,
+        leidenalg.RBConfigurationVertexPartition,
+        weights="weight",
+        resolution_parameter=resolution,
+        seed=SEED,
+    )
+    group_sizes = np.array(result.sizes())
+    kept = group_sizes[group_sizes >= MIN_MODULE_SIZE]
+    rows.append({
+        "resolution": resolution,
+        "modules": len(kept),
+        "largest": kept.max(initial=0),
+        "genes in a module": kept.sum(),
+        "modularity": round(result.modularity, 3),
+    })
+
+pd.DataFrame(rows).set_index("resolution")
+
+# %% [markdown]
+# From 0.1 to 1.25 the modularity stays at 0.51 and almost every connected gene stays in a module: a highes resolution only splits large modules into smaller ones. Between 0.75 and 1.25 the result is stable: 13 to 14 modules, about 8,665 genes, modularity 0.51. Above 1.25 the structure breaks down: modularity drops to 0.41 at 1.5 and 0.30 at 2, and from 2 onwards about 1,000 genes fall into groups that are too small to count as a module.
+#
+# We keep `RESOLUTION = 1.0`: it has the highest modularity and lies in the middle of the stable range.
+
+# %% [markdown]
+# ### Modules in the matrix
+#
+# The same matrix as in section 4, but now the genes are sorted by module instead of by tissue (a random sample of `2,000` genes that are in a module). A black dot means two genes are connected; each red box is one module. If Leiden found real groups, every box is filled with dots, with few dots outside the boxes.
+#
+# The coloured strip on the left shows the tissue where each gene is highest (same colours as the network drawing in section 4, other tissues in grey). This shows how modules relate to tissues: a module with one colour belongs to one tissue, a module with several colours is shared between tissues.
+
+# %%
+sample = modules[modules >= 0].sample(2000, random_state=SEED).sort_values()
+positions = log_expression.index.get_indexer(sample.index)
+connected = correlation[np.ix_(positions, positions)] >= MIN_CORRELATION
+
+n = len(sample)
+strip_width = n / 30
+strip = np.array([to_rgb(colors.get(peak_tissue[gene], "lightgray")) for gene in sample.index])
+blocks = pd.Series(np.arange(n)).groupby(sample.to_numpy()).agg(["min", "max", "mean"])
+
+fig, ax = plt.subplots(figsize=(9, 8))
+ax.imshow(connected, cmap="Greys", interpolation="none", extent=(-0.5, n - 0.5, n - 0.5, -0.5))
+ax.imshow(strip[:, None, :], interpolation="none", extent=(-2 * strip_width, -strip_width / 2, n - 0.5, -0.5))
+for start, end in blocks[["min", "max"]].itertuples(index=False):
+    ax.add_patch(Rectangle(
+        (start - 0.5, start - 0.5), end - start + 1, end - start + 1,
+        fill=False, edgecolor="red", linewidth=0.8,
+    ))
+ax.set(xlim=(-2 * strip_width, n - 0.5), ylim=(n - 0.5, -0.5), aspect="equal", xticks=[])
+ax.set_yticks(blocks["mean"], [f"M{module}" for module in blocks.index], fontsize=7)
+for tissue, color in colors.items():
+    ax.scatter([], [], color=color, s=20, label=tissue)
+ax.legend(loc="upper left", bbox_to_anchor=(1, 1), fontsize=7)
+plt.show()
+
+# %% [markdown]
+# ### What does each module do where?
+#
+# To see in which tissues, stages and sexes a module is active, we summarise each module with one expression profile: its **eigengene**. This is the first principle component of the module's genes: the pattern across the 120 samples that best describees all of them at once.
+#
+# - Each gene is first standardised (mean 0, standard deviation 1), so highly expressed genes do not dominate.
+# - The sign of a principal component is arbitrary, so we flip it where needed: a high eigengene means the module's genes are high.
+# - The percentage after each module is how much of the module's variation the eigengene explains. A high percentage means the genes really move together and the eigengene is a good summary.
+#
+# The heatmap shows the eigengene averaged per condition: red means the module is high there, blue that it is low.
+
+# %%
+scaled = log_expression.sub(log_expression.mean(axis="columns"), axis="rows")
+scaled = scaled.div(log_expression.std(axis="columns"), axis="rows")
+in_module = modules[modules >= 0]
+
+eigengenes, explained = {}, {}
+for module, members in in_module.groupby(in_module):
+    values = scaled.loc[members.index].to_numpy()
+    _, singular, components = np.linalg.svd(values, full_matrices=False)
+    first = components[0]
+    eigengenes[module] = first * np.sign(np.corrcoef(first, values.mean(axis=0))[0, 1])
+    explained[module] = singular[0] ** 2 / (singular ** 2).sum()
+
+eigengenes = pd.DataFrame(eigengenes, index=log_expression.columns)
+explained = pd.Series(explained)
+explained.round(2)
+
+# %%
+per_condition = eigengenes.groupby(conditions).mean()
+limit = per_condition.abs().max().max()
+
+fig, ax = plt.subplots(figsize=(14, 5))
+image = ax.imshow(per_condition.T, cmap="RdBu_r", vmin=-limit, vmax=limit, aspect="auto")
+ax.set_xticks(range(len(per_condition)), per_condition.index, rotation=90, fontsize=7)
+ax.set_yticks(
+    range(len(per_condition.columns)),
+    [f"M{module} ({explained[module]:.0%})" for module in per_condition.columns],
+    fontsize=7,
+)
+fig.colorbar(image, label="Eigengene (mean per condition)")
 plt.show()
