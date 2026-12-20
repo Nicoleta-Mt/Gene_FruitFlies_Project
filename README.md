@@ -23,6 +23,33 @@ uv run src/main.py
 
 Settings are in `src/config.py`. Output goes to `data/processed` and `results/figures`.
 
+### Threshold sensitivity
+
+To compare how the minimum number of samples expressing a gene and the minimum
+absolute Pearson correlation affect network structure, run:
+
+```bash
+uv run jupytext --sync notebooks/threshold-sensitivity.py
+uv run jupyter lab notebooks/threshold-sensitivity.ipynb
+```
+
+Run all cells to evaluate the threshold grid and tissue influence. The notebook
+holds the `FPKM >= 1` expression cutoff and `log2(FPKM + 1)` transformation
+constant. Its percent-format source is `notebooks/threshold-sensitivity.py`;
+the local `.ipynb` is not committed. Results are written to
+`results/threshold-sensitivity`.
+
+Before committing, update the source and HTML report after running and saving
+the notebook:
+
+```bash
+uv run jupytext --sync notebooks/threshold-sensitivity.ipynb
+uv run jupyter nbconvert --log-level ERROR --to html notebooks/threshold-sensitivity.ipynb
+```
+
+Commit `notebooks/threshold-sensitivity.py` and
+`notebooks/threshold-sensitivity.html`, not the local `.ipynb`.
+
 ## Notebook
 
 `notebooks/co-expression.py` goes through the analysis step by step, from the raw
